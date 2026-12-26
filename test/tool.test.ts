@@ -8,7 +8,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { Value } from "typebox/value";
+import { compile, map } from "@earendil-works/pi-schema";
 import {
 	BACKGROUND_CONTEXT,
 	withAbortSignal,
@@ -349,7 +349,7 @@ describe("Review Focus 5: malformed inputs fail before any seed", () => {
 			try {
 				// The pipeline the harness runs: repair, schema check, validate.
 				const prepared = tool.prepareArguments!(input);
-				if (Value.Check(AskParamsSchema, prepared)) {
+				if (compile(AskParamsSchema).check(prepared)) {
 					const invalid = validateAsk(prepared);
 					if (invalid === null) throw new Error("expected the input to be malformed");
 					const result = asResult(await tool.execute(prepared, apiFor(), BACKGROUND_CONTEXT));
@@ -359,7 +359,7 @@ describe("Review Focus 5: malformed inputs fail before any seed", () => {
 				} else {
 					// Schema-level rejections fail the call before execute ever runs;
 					// the harness's invalid_arguments error carries the failing rule.
-					const errors = [...Value.Errors(AskParamsSchema, prepared)];
+					const errors = compile(AskParamsSchema).errors(prepared);
 					expect(errors.length).toBeGreaterThan(0);
 					// Numeric limits pin the failing RULE (maxItems/minItems/maxLength),
 					// not a bare number that any message could carry.

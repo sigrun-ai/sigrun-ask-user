@@ -6,8 +6,9 @@
  * free-text labels, and no preview on multi-select.
  */
 
+import { compile } from "@earendil-works/pi-schema";
 import { describe, expect, it } from "vitest";
-import { Value } from "typebox/value";
+
 import { AskParamsSchema, prepareAskArguments, type AskParams } from "../src/schema.js";
 import { validateAsk } from "../src/validate.js";
 
@@ -31,17 +32,17 @@ function params(questions: AskParams["questions"]) {
 
 describe("AskParamsSchema", () => {
 	it("accepts a minimal valid call", () => {
-		expect(Value.Check(AskParamsSchema, params([question()]))).toBe(true);
+		expect(compile(AskParamsSchema).check(params([question()]))).toBe(true);
 	});
 
 	it("rejects 0 and 5 questions", () => {
-		expect(Value.Check(AskParamsSchema, params([]))).toBe(false);
-		expect(Value.Check(AskParamsSchema, params([question(), question(), question(), question(), question()]))).toBe(false);
+		expect(compile(AskParamsSchema).check(params([]))).toBe(false);
+		expect(compile(AskParamsSchema).check( params([question(), question(), question(), question(), question()]))).toBe(false);
 	});
 
 	it("rejects 1 and 5 options", () => {
 		const oneOption = question({ options: [{ label: "Postgres", description: "Only choice" }] });
-		expect(Value.Check(AskParamsSchema, params([oneOption]))).toBe(false);
+		expect(compile(AskParamsSchema).check( params([oneOption]))).toBe(false);
 
 		const fiveOptions = question({
 			options: [
@@ -52,12 +53,12 @@ describe("AskParamsSchema", () => {
 				{ label: "LevelDB", description: "E" },
 			],
 		});
-		expect(Value.Check(AskParamsSchema, params([fiveOptions]))).toBe(false);
+		expect(compile(AskParamsSchema).check( params([fiveOptions]))).toBe(false);
 	});
 
 	it("rejects a 17-character header", () => {
-		expect(Value.Check(AskParamsSchema, params([question({ header: "x".repeat(17) })]))).toBe(false);
-		expect(Value.Check(AskParamsSchema, params([question({ header: "x".repeat(16) })]))).toBe(true);
+		expect(compile(AskParamsSchema).check( params([question({ header: "x".repeat(17) })]))).toBe(false);
+		expect(compile(AskParamsSchema).check( params([question({ header: "x".repeat(16) })]))).toBe(true);
 	});
 
 	it("rejects a 61-character label", () => {
@@ -67,7 +68,7 @@ describe("AskParamsSchema", () => {
 				{ label: "SQLite", description: "Fine" },
 			],
 		});
-		expect(Value.Check(AskParamsSchema, params([longLabel]))).toBe(false);
+		expect(compile(AskParamsSchema).check( params([longLabel]))).toBe(false);
 	});
 });
 

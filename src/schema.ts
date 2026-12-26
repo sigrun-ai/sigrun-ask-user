@@ -7,24 +7,24 @@
  * `validate.ts`.
  */
 
-import { Type, type Static } from "typebox";
+import { arr, bool, obj, opt, str, type Static } from "@earendil-works/pi-schema";
 
-export const AskOptionSchema = Type.Object({
-	label: Type.String({ maxLength: 60, description: "Short option label" }),
-	description: Type.String({ description: "What this option implies" }),
-	preview: Type.Optional(Type.String({ description: "Markdown preview (single-select questions only)" })),
-});
+export const AskOptionSchema = obj({
+	label: str({ maxLength: 60, description: "Short option label" }),
+	description: str({ description: "What this option implies" }),
+	preview: opt(str({ description: "Markdown preview (single-select questions only)" })),
+}, { open: true });
 
-export const AskQuestionSchema = Type.Object({
-	question: Type.String({ description: "The full question text" }),
-	header: Type.String({ maxLength: 16, description: "Short chip label, at most 16 characters" }),
-	multiSelect: Type.Optional(Type.Boolean({ description: "Allow choosing more than one option" })),
-	options: Type.Array(AskOptionSchema, { minItems: 2, maxItems: 4 }),
-});
+export const AskQuestionSchema = obj({
+	question: str({ description: "The full question text" }),
+	header: str({ maxLength: 16, description: "Short chip label, at most 16 characters" }),
+	multiSelect: opt(bool({ description: "Allow choosing more than one option" })),
+	options: arr(AskOptionSchema, { minItems: 2, maxItems: 4 }),
+}, { open: true });
 
-export const AskParamsSchema = Type.Object({
-	questions: Type.Array(AskQuestionSchema, { minItems: 1, maxItems: 4 }),
-});
+export const AskParamsSchema = obj({
+	questions: arr(AskQuestionSchema, { minItems: 1, maxItems: 4 }),
+}, { open: true });
 
 export type AskOption = Static<typeof AskOptionSchema>;
 export type AskQuestion = Static<typeof AskQuestionSchema>;

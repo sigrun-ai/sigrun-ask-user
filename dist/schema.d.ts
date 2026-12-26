@@ -6,33 +6,33 @@
  * carry over (spec §7.1); rules a schema cannot express live in
  * `validate.ts`.
  */
-import { Type, type Static } from "typebox";
-export declare const AskOptionSchema: Type.TObject<{
-    label: Type.TString;
-    description: Type.TString;
-    preview: Type.TOptional<Type.TString>;
+import { type Static } from "@earendil-works/pi-schema";
+export declare const AskOptionSchema: import("@earendil-works/pi-schema").Schema<{
+    label: string;
+    description: string;
+    preview?: string | undefined;
 }>;
-export declare const AskQuestionSchema: Type.TObject<{
-    question: Type.TString;
-    header: Type.TString;
-    multiSelect: Type.TOptional<Type.TBoolean>;
-    options: Type.TArray<Type.TObject<{
-        label: Type.TString;
-        description: Type.TString;
-        preview: Type.TOptional<Type.TString>;
-    }>>;
+export declare const AskQuestionSchema: import("@earendil-works/pi-schema").Schema<{
+    question: string;
+    header: string;
+    multiSelect?: boolean | undefined;
+    options: {
+        label: string;
+        description: string;
+        preview?: string | undefined;
+    }[];
 }>;
-export declare const AskParamsSchema: Type.TObject<{
-    questions: Type.TArray<Type.TObject<{
-        question: Type.TString;
-        header: Type.TString;
-        multiSelect: Type.TOptional<Type.TBoolean>;
-        options: Type.TArray<Type.TObject<{
-            label: Type.TString;
-            description: Type.TString;
-            preview: Type.TOptional<Type.TString>;
-        }>>;
-    }>>;
+export declare const AskParamsSchema: import("@earendil-works/pi-schema").Schema<{
+    questions: {
+        question: string;
+        header: string;
+        multiSelect?: boolean | undefined;
+        options: {
+            label: string;
+            description: string;
+            preview?: string | undefined;
+        }[];
+    }[];
 }>;
 export type AskOption = Static<typeof AskOptionSchema>;
 export type AskQuestion = Static<typeof AskQuestionSchema>;
