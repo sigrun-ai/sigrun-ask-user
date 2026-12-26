@@ -5,10 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-26
+
+### Changed
+
+- The test fake host satisfies core 0.23.0's `SigrunHost` contract, which carries the tool-output spill's narrowing-hint surface (`spillHints`). The tools suite's no-park helper reads pi-durable 1.6.1's flat park tag.
+- pi-durable 1.12.0, pi-ai 1.12.0 and chord 1.12.0, with the declared peers moved to `~1.12.0` and the dev pins to `1.12.0` — the shape a 1.12.0 host requires, since its loader quarantines an extension whose declared peer excludes the running host and treats pi-durable as an EXACT host module.
+- The dev toolchain moves with the family: TypeScript 7.1.2 and vitest 5.1.2.
+
 ## [0.2.1] - 2026-11-24
 
 ### Fixed
-
 - The fake host now satisfies the whole host contract the release gate
   typechecks (`conversations.setAutoName`/`markContext`, scoped
   `secrets.delete`, `models.isLocal`, and the host-level settings/embeddings
@@ -28,7 +35,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   what makes this release installable under a 1.6.0 host.
 
 ## [0.1.2] - 2026-11-08
-
 - CI: test against the latest released core (core-ref: release). No code change.
 
 ## [0.1.1] - 2026-11-07
