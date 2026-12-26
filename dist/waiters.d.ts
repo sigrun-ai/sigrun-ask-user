@@ -15,7 +15,7 @@
  * the user answers or declines, never a timeout).
  */
 import type { Context } from "@earendil-works/chord/context";
-import type { JsonValue } from "@earendil-works/chord";
+import type { JsonValue } from "@earendil-works/chord/json";
 import type { ExtensionLifecyclePayload } from "@sigrun/sigrun/extension";
 /** The terminal outcome of one wait. */
 export type Settled = {

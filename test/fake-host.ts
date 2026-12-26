@@ -187,6 +187,7 @@ export async function createFakeHost(opts: FakeHostOptions = {}): Promise<FakeHo
 		}),
 		declineInteraction: notUsed(),
 		publishedHooks: { get: notUsed(), call: notUsed() },
+		spillHints: { get: notUsed(), set: notUsed() },
 	};
 
 	return {
