@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-28
+
+### Changed
+
+- **A question now waits by PARKING, so the wait survives a restart.**
+
+  The card was always durable; the wait was not. It lived in an in-memory
+  `Waiters` map keyed by callId and resolved by the `interactionSettled`
+  lifecycle event — so a restart dropped every waiter, which is why the tool
+  carried `waiters.shuttingDown` to tell a clean shutdown (leave the record
+  pending for the rerun) from a real cancellation, and why a crash could be
+  told from neither.
+
+  The tool now seeds `parkedTaskId: api.taskId` and returns a park. Whichever
+  path settles the record wakes that task, and the call runs again — with no
+  invocation held in the meantime, so a question awaiting a human no longer
+  keeps a process alive. The record stays authoritative: a signal says "look
+  again", never "here is the answer", so a lost or duplicated signal cannot
+  fabricate one.
+
+  Cancellation moved to `cancel()`, which re-reads the record first, so a
+  human's answer can never be overwritten by the tool's own settle.
+
+  `@sigrun/sigrun` is now a peer at `>=0.26.0`: the park calls
+  `host.signals`, which earlier cores do not carry.
+
 ## [0.2.3] - 2026-12-26
 
 ### Changed

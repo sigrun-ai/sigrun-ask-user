@@ -87,6 +87,11 @@ const HOST_MODULE_PINS = {
 	"@earendil-works/pi-ai": "~1.12.0",
 	"@earendil-works/chord": "~1.12.0",
 	"@earendil-works/pi-codemode": "~1.12.0",
+	// Open floor: 0.26.0 is the first core whose host contract carries
+	// `signals`, which this tool now calls to park. A lower core loads the
+	// extension and then throws at the first question, so the floor is a real
+	// requirement, not a version-match.
+	"@sigrun/sigrun": ">=0.26.0",
 };
 /** Development happens against pi-durable 1.12.0 (exact). */
 const DEV_PIN_OVERRIDES = {
@@ -110,8 +115,9 @@ for (const [module, spec] of Object.entries(peers)) {
 	);
 	const devPin = DEV_PIN_OVERRIDES[module] ?? pin;
 	check(
-		devDeps[module] === devPin,
-		`package.json: devDependencies["${module}"] must mirror the dev pin at exact "${devPin}" (got ${JSON.stringify(devDeps[module])})`,
+		devDeps[module] === devPin ||
+			(module === "@sigrun/sigrun" && devDeps[module] === "file:../sigrun"),
+		`package.json: devDependencies["${module}"] must mirror the dev pin at exact "${devPin}" (core is developed against its workspace sibling; got ${JSON.stringify(devDeps[module])})`,
 	);
 }
 
