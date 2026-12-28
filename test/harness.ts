@@ -4,7 +4,7 @@
  * installed, proving the round trip through pi-durable's argument
  * repair (`prepareArguments` runs before validation) and the tool's
  * own wait — the fake host records the seeded card, and the test
- * settles it through the waiters.
+ * settles it, and the parked tool wakes from the record.
  *
  * Pattern: sigrun-todo's test/harness.ts.
  */
@@ -23,7 +23,6 @@ import {
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createAskTool } from "../src/tool.js";
-import { Waiters } from "../src/waiters.js";
 import type { FakeHost } from "./fake-host.js";
 
 export interface OpenedHarness {
@@ -31,7 +30,6 @@ export interface OpenedHarness {
 	readonly defaultModel: ModelRef;
 	readonly registry: ReturnType<typeof createRegistry>;
 	readonly faux: ReturnType<typeof fauxProvider>;
-	readonly waiters: Waiters;
 }
 
 /**
@@ -55,12 +53,11 @@ export async function openAskHarness(
 	models.setProvider(faux.provider);
 	const defaultModel: ModelRef = { provider: "faux", modelId: "m" };
 
-	const waiters = new Waiters();
 	const registry = createRegistry();
 	registry.install(
 		defineExtension({
 			name: "ask-user",
-			tools: [createAskTool({ host, waiters })],
+			tools: [createAskTool({ host })],
 		}),
 	);
 
@@ -71,7 +68,7 @@ export async function openAskHarness(
 	);
 	harness.resume();
 
-	return { harness, defaultModel, registry, faux, waiters };
+	return { harness, defaultModel, registry, faux };
 }
 
 /** Fresh temp dir; the test body receives it and must clean up. */

@@ -53,19 +53,21 @@ describe("createAskUser", () => {
 		expect(createAskUser.length).toBe(1);
 	});
 
-	it("returns exactly the extension, interaction kinds, interactive tools, and lifecycle handlers", async () => {
+	it("returns exactly the extension, interaction kinds, and interactive tools", async () => {
 		const host = await createFakeHost();
 		try {
 			const result = createAskUser(host);
+			// NO lifecycle handlers: the wait is a park the host wakes, so there
+			// is nothing left for the extension to route or flag on shutdown.
 			expect(Object.keys(result).sort()).toEqual(
-				["extension", "harnessShutdown", "interactionSettled", "interactiveTools", "interactionKinds"].sort(),
+				["extension", "interactionKinds", "interactiveTools"].sort(),
 			);
 			if (result.extension === undefined) throw new Error("extension missing");
 			expect(result.extension.name).toBe("ask-user");
 			expect(result.interactionKinds).toEqual([ASK_KIND]);
 			expect(result.interactiveTools).toEqual(["ask_user_question"]);
-			expect(typeof result.interactionSettled).toBe("function");
-			expect(typeof result.harnessShutdown).toBe("function");
+			expect(result.interactionSettled).toBeUndefined();
+			expect(result.harnessShutdown).toBeUndefined();
 		} finally {
 			await host.cleanup();
 		}
@@ -84,67 +86,4 @@ describe("createAskUser", () => {
 		}
 	});
 
-	it("harnessShutdown sets the flag the tool's abort path reads", async () => {
-		const host = await createFakeHost();
-		try {
-			const result = createAskUser(host);
-			if (result.extension === undefined) throw new Error("extension missing");
-			// Settling during shutdown must leave the record PENDING (the
-			// rerun after restart re-seeds it). Probe: start a wait, flip the
-			// flag, abort the wait — the record must NOT be cancelled.
-			const tool = (result.extension.tools ?? []).find((t) => t.name === "ask_user_question");
-			if (tool === undefined) throw new Error("tool missing");
-			const controller = new AbortController();
-			const context = withAbortSignal(controller.signal, BACKGROUND_CONTEXT);
-			const executing = tool.execute(PARAMS, apiFor("call-shutdown"), context);
-			const rejection = executing.then(
-				() => "resolved",
-				() => "rejected",
-			);
-			// Let the execute body reach the wait before aborting.
-			await new Promise((resolve) => setImmediate(resolve));
-			const shutdown = result.harnessShutdown as (() => void) | undefined;
-			shutdown?.();
-			controller.abort(new Error("harness closing"));
-			expect(await rejection).toBe("rejected");
-			// The record survives: a real cancel would have settled it.
-			const snap = await host.snapshotInteraction(CID, "call-shutdown", BACKGROUND_CONTEXT);
-			expect(snap?.status).toBe("pending");
-		} finally {
-			await host.cleanup();
-		}
-	});
-
-	it("interactionSettled routes the event to a pending wait", async () => {
-		const host = await createFakeHost();
-		try {
-			const result = createAskUser(host);
-			if (result.extension === undefined) throw new Error("extension missing");
-			const tool = (result.extension.tools ?? []).find((t) => t.name === "ask_user_question");
-			if (tool === undefined) throw new Error("tool missing");
-			const executing = tool.execute(PARAMS, apiFor("call-settle"), BACKGROUND_CONTEXT);
-			// Let the execute body reach the wait before settling.
-			await new Promise((resolve) => setImmediate(resolve));
-			const settle = result.interactionSettled as
-				| ((event: ExtensionLifecyclePayload["interactionSettled"]) => void)
-				| undefined;
-			if (settle === undefined) throw new Error("interactionSettled missing");
-			settle({
-				conversationId: CID,
-				callId: "call-settle",
-				kind: ASK_KIND,
-				status: "answered",
-				// The REAL event shape: the plain values map (core event-bus
-				// pushes `record.answer.values`), NOT `{ values: {...} }`.
-				answer: { q1: "o1" },
-			});
-			const settled = asResult(await executing);
-			expect(settled.isError).toBeUndefined();
-			// The rendered answer proves the values survived the fold: a
-			// wrong event shape would render "Pick: " with no selection.
-			expect(textOf(settled)).toBe("Pick: Alpha");
-		} finally {
-			await host.cleanup();
-		}
-	});
 });

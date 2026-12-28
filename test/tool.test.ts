@@ -24,9 +24,9 @@ import type {
 } from "@earendil-works/pi-durable";
 import { ASK_KIND } from "../src/card.js";
 import { AskParamsSchema, type AskParams } from "../src/schema.js";
+import type { SigrunHost } from "@sigrun/sigrun/extension";
 import { createAskTool } from "../src/tool.js";
 import { validateAsk } from "../src/validate.js";
-import { Waiters } from "../src/waiters.js";
 import { createFakeHost, type FakeHost } from "./fake-host.js";
 import { cleanupDir, closeOpened, openAskHarness, tempDir } from "./harness.js";
 
@@ -48,20 +48,38 @@ const PARAMS: AskParams = {
 
 interface Setup {
 	host: FakeHost;
-	waiters: Waiters;
 	tool: ToolRegistration;
 }
 
 async function setup(opts: Parameters<typeof createFakeHost>[0] = {}): Promise<Setup> {
 	const host = await createFakeHost(opts);
-	const waiters = new Waiters();
-	const tool = createAskTool({ host, waiters });
-	return { host, waiters, tool };
+	const tool = createAskTool({ host });
+	return { host, tool };
 }
 
 /** The api the tool reads; the rest of the execution api is unused. */
+/** The task id every fake api reports (what a settle must wake). */
+const TASK_ID = 4242;
+
 function apiFor(callId = "call-1"): ToolExecutionApi {
-	return { conversationId: CID, callId } as unknown as ToolExecutionApi;
+	return {
+		conversationId: CID,
+		callId,
+		taskId: TASK_ID,
+		wake: undefined,
+		checkpoint: undefined,
+	} as unknown as ToolExecutionApi;
+}
+
+/** The same api, on a RERUN the harness resumed after a park. */
+function wakeApi(callId = "call-1"): ToolExecutionApi {
+	return {
+		conversationId: CID,
+		callId,
+		taskId: TASK_ID,
+		wake: { reason: "signal", signal: "sigrun.interaction.settled", key: callId },
+		checkpoint: { callId },
+	} as unknown as ToolExecutionApi;
 }
 
 /** Tests drive a tool that never parks: narrow, asserting no park happened. */
@@ -76,67 +94,74 @@ function textOf(result: ToolExecutionResult): string {
 }
 
 describe("the happy path", () => {
-	it("seeds a declinable card and returns the answer lines on settle", async () => {
-		const { host, waiters, tool } = await setup();
+	it("seeds a declinable card carrying the parked task id, then parks", async () => {
+		const { host, tool } = await setup();
 		try {
-			const pending = tool.execute(PARAMS, apiFor(), BACKGROUND_CONTEXT);
-			// Let execute reach the wait before settling.
-			await Promise.resolve();
-			await Promise.resolve();
-			await Promise.resolve();
+			const parked = await tool.execute(PARAMS, apiFor(), BACKGROUND_CONTEXT);
+			// No human has answered, so the call PARKS rather than returning.
+			expect(parked).toMatchObject({ kind: "sleep" });
+			const park = parked as unknown as {
+				signals: readonly { signal: string; key: string }[];
+			};
+			// One wait, on the interaction-settled signal, keyed by the callId.
+			expect(park.signals).toEqual([
+				{ signal: "sigrun.interaction.settled", key: "call-1" },
+			]);
 
 			const seeded = host.calls.find((c) => c.method === "seedInteraction");
 			expect(seeded).toBeDefined();
-			const record = seeded!.args[0] as { kind: string; callId: string; status: string; declinable?: true; body: unknown };
+			const record = seeded!.args[0] as {
+				kind: string;
+				callId: string;
+				status: string;
+				declinable?: true;
+				parkedTaskId?: number;
+				body: unknown;
+			};
 			expect(record.kind).toBe(ASK_KIND);
 			expect(record.callId).toBe("call-1");
 			expect(record.status).toBe("pending");
 			expect(record.declinable).toBe(true);
-
-			waiters.settle({
-				conversationId: CID,
-				callId: "call-1",
-				kind: ASK_KIND,
-				status: "answered",
-				answer: { q1: "o2" },
-			});
-			const result = asResult(await pending);
-			expect(result.isError).toBeUndefined();
-			expect(textOf(result)).toBe("Stack: Beta");
+			// The task a settle must wake.
+			expect(record.parkedTaskId).toBe(Number(TASK_ID));
+			// Parking is not a cancellation: nothing was settled.
 			expect(host.calls.some((c) => c.method === "settleInteraction")).toBe(false);
+		} finally {
+			await host.cleanup();
+		}
+	});
+
+	it("the wake rerun answers from the RECORD, not from the signal", async () => {
+		const { host, tool } = await setup();
+		try {
+			await tool.execute(PARAMS, apiFor(), BACKGROUND_CONTEXT);
+			// The human answers between runs; the record now says answered.
+			host.records.set("call-1", {
+				kind: ASK_KIND,
+				callId: "call-1",
+				status: "answered",
+				createdAt: 1,
+				answer: { values: { q1: "o2" } },
+			});
+			const result = await tool.execute(PARAMS, wakeApi(), BACKGROUND_CONTEXT);
+			expect(result).not.toHaveProperty("kind");
+			expect(textOf(result as ToolExecutionResult)).toBe("Stack: Beta");
 		} finally {
 			await host.cleanup();
 		}
 	});
 });
 
-describe("a rejecting seed leaves no waiter behind", () => {
-	it("execute rejects with the seed error and the next settle under the callId is dropped", async () => {
-		const { host, waiters, tool } = await setup({ seedRejects: true });
+describe("a rejecting seed is a plain throw", () => {
+	it("execute rejects with the seed error and settles nothing", async () => {
+		const { host, tool } = await setup({ seedRejects: true });
 		try {
 			await expect(tool.execute(PARAMS, apiFor(), BACKGROUND_CONTEXT)).rejects.toThrow(
 				"store unavailable",
 			);
-			// The waiter registered before the seed must be gone: settling
-			// under the same callId is a no-op, not a resolve into the void.
-			waiters.settle({
-				conversationId: CID,
-				callId: "call-1",
-				kind: ASK_KIND,
-				status: "answered",
-				answer: { q1: "o1" },
-			});
-			// A fresh wait under the callId resolves normally (the registry
-			// was cleaned; no stale resolver swallowed the event).
-			const again = waiters.wait("call-1", BACKGROUND_CONTEXT);
-			waiters.settle({
-				conversationId: CID,
-				callId: "call-1",
-				kind: ASK_KIND,
-				status: "answered",
-				answer: { q1: "o2" },
-			});
-			expect(await again).toEqual({ status: "answered", values: { q1: "o2" } });
+			// Nothing was parked and nothing was cancelled: the seed failed, so
+			// there is no card and no wait to leak.
+			expect(host.calls.some((c) => c.method === "settleInteraction")).toBe(false);
 		} finally {
 			await host.cleanup();
 		}
@@ -163,45 +188,12 @@ describe("Review Focus 4: an already-settled snapshot resolves without any settl
 	});
 });
 
-describe("Review Focus 1: the abort path", () => {
-	function abortedContext(): { context: Context; abort: () => void; reason: Error } {
-		const controller = new AbortController();
-		const reason = new Error("run aborted");
-		return {
-			context: withAbortSignal(controller.signal, BACKGROUND_CONTEXT),
-			abort: () => controller.abort(reason),
-			reason,
-		};
-	}
-
-	it("shuttingDown: no settleInteraction, the abort propagates", async () => {
-		const { host, waiters, tool } = await setup();
-		try {
-			const { context, abort, reason } = abortedContext();
-			const pending = tool.execute(PARAMS, apiFor(), context);
-			await Promise.resolve();
-			await Promise.resolve();
-			await Promise.resolve();
-			waiters.shuttingDown = true;
-			abort();
-			// Identity, not message text: a null rejection passes toThrow(string).
-			await expect(pending).rejects.toBe(reason);
-			expect(host.calls.some((c) => c.method === "settleInteraction")).toBe(false);
-		} finally {
-			await host.cleanup();
-		}
-	});
-
-	it("without the flag: exactly one settleInteraction(..., \"cancelled\"), then the abort propagates", async () => {
+describe("the abort path: cancel() on a parked call", () => {
+	it("a still-pending card becomes cancelled, exactly once", async () => {
 		const { host, tool } = await setup();
 		try {
-			const { context, abort, reason } = abortedContext();
-			const pending = tool.execute(PARAMS, apiFor(), context);
-			await Promise.resolve();
-			await Promise.resolve();
-			await Promise.resolve();
-			abort();
-			await expect(pending).rejects.toBe(reason);
+			await tool.execute(PARAMS, apiFor(), BACKGROUND_CONTEXT);
+			await tool.cancel?.(PARAMS, apiFor(), BACKGROUND_CONTEXT);
 			const settles = host.calls.filter((c) => c.method === "settleInteraction");
 			expect(settles).toHaveLength(1);
 			expect(settles[0].args).toEqual(["call-1", "cancelled"]);
@@ -210,35 +202,33 @@ describe("Review Focus 1: the abort path", () => {
 		}
 	});
 
-	it("a rejecting settle still propagates the original abort, with no unhandled rejection", async () => {
-		const { host, tool } = await setup({ settleRejects: true });
+	it("an already-answered card is NOT overwritten", async () => {
+		const { host, tool } = await setup();
 		try {
-			const { context, abort, reason } = abortedContext();
-			const pending = tool.execute(PARAMS, apiFor(), context);
-			await Promise.resolve();
-			await Promise.resolve();
-			await Promise.resolve();
-			abort();
-			await expect(pending).rejects.toBe(reason);
-			const settles = host.calls.filter((c) => c.method === "settleInteraction");
-			expect(settles).toHaveLength(1);
+			await tool.execute(PARAMS, apiFor(), BACKGROUND_CONTEXT);
+			// The human answered first; the abort must not clobber it.
+			host.records.set("call-1", {
+				kind: ASK_KIND,
+				callId: "call-1",
+				status: "answered",
+				createdAt: 1,
+				answer: { values: { q1: "o2" } },
+			});
+			await tool.cancel?.(PARAMS, apiFor(), BACKGROUND_CONTEXT);
+			expect(host.calls.some((c) => c.method === "settleInteraction")).toBe(false);
+			expect(host.records.get("call-1")?.status).toBe("answered");
 		} finally {
 			await host.cleanup();
 		}
 	});
 
-	it("an answer committed before the abort wins the race and stands", async () => {
-		const { host, tool } = await setup({ answerAfterFirstSnapshot: { values: { q1: "o2" } } });
+	it("a rejecting settle is logged, never thrown (a closing session must not crash the abort)", async () => {
+		const { host, tool } = await setup({ settleRejects: true });
 		try {
-			const { context, abort } = abortedContext();
-			const pending = tool.execute(PARAMS, apiFor(), context);
-			await Promise.resolve();
-			await Promise.resolve();
-			await Promise.resolve();
-			abort();
-			const result = asResult(await pending);
-			expect(textOf(result)).toBe("Stack: Beta");
-			expect(host.calls.some((c) => c.method === "settleInteraction")).toBe(false);
+			await tool.execute(PARAMS, apiFor(), BACKGROUND_CONTEXT);
+			// Resolves, does not reject.
+			await tool.cancel?.(PARAMS, apiFor(), BACKGROUND_CONTEXT);
+			expect(host.calls.filter((c) => c.method === "settleInteraction")).toHaveLength(1);
 		} finally {
 			await host.cleanup();
 		}
@@ -374,7 +364,15 @@ describe("Review Focus 5: malformed inputs fail before any seed", () => {
 });
 
 describe("the real harness round trip", () => {
-	it("a JSON-string questions argument parses, seeds, and answers", async () => {
+	/**
+	 * The full park-and-wake cycle needs CORE'S signal token, which lives in
+	 * core's source (`src/harness/interactions.ts`) and is not exported through
+	 * the extension surface. Core's own `signal-seam` suite covers the wake
+	 * end-to-end against a real seam host; this package covers the half it owns:
+	 * that a model's tool call reaches the tool, the arguments parse, the card is
+	 * seeded with the parked task id, and the call PARKS rather than returning.
+	 */
+	it("a JSON-string questions argument parses, seeds with the parked task id, and parks", async () => {
 		const dir = await tempDir("sigrun-ask-user-tool-");
 		const host = await createFakeHost();
 		try {
@@ -387,41 +385,26 @@ describe("the real harness round trip", () => {
 					),
 					{ stopReason: "toolUse" },
 				),
-				fauxAssistantMessage("answered"),
+				fauxAssistantMessage("done"),
 			]);
 			try {
 				const root = await opened.harness.root(BACKGROUND_CONTEXT, {
 					agent: { model: opened.defaultModel },
 				});
-				const submission = await root.submit({ type: "input", content: "pick one" }, BACKGROUND_CONTEXT);
+				await root.submit({ type: "input", content: "pick one" }, BACKGROUND_CONTEXT);
 
-				// Wait until the tool seeded its card, then settle it.
+				// The tool must have SEEDED — which means the JSON-string argument
+				// parsed and validated, since an invalid call seeds nothing.
 				const deadline = Date.now() + 5000;
 				while (!host.calls.some((c) => c.method === "seedInteraction")) {
 					if (Date.now() > deadline) throw new Error("the card was never seeded");
 					await new Promise((resolve) => setTimeout(resolve, 10));
 				}
-				opened.waiters.settle({
-					conversationId: root.id,
-					callId: "call-1",
-					kind: ASK_KIND,
-					status: "answered",
-					answer: { q1: "o2" },
-				});
-
-				expect((await submission.wait(BACKGROUND_CONTEXT)).status).toBe("done");
-				await root.waitForIdle(BACKGROUND_CONTEXT);
-
 				const seeded = host.calls.find((c) => c.method === "seedInteraction");
-				expect(seeded).toBeDefined();
-
-				// The transcript's tool result carries the answer line.
-				const conversation = await opened.harness.conversation(root.id, BACKGROUND_CONTEXT);
-				if (conversation === undefined) throw new Error("missing conversation");
-				const page = await conversation.entries({ order: "ascending" }, 100, undefined, BACKGROUND_CONTEXT);
-				const toolResult = page.items.find((e) => e.kind === "pi.tool-result");
-				const message = toolResult?.model?.[0] as { content?: { type: string; text?: string }[] } | undefined;
-				expect(message?.content?.[0]?.text).toBe("Stack: Beta");
+				const record = seeded!.args[0] as { callId: string; parkedTaskId?: number };
+				expect(record.callId).toBe("call-1");
+				// The task a settle would wake, stamped by the tool.
+				expect(record.parkedTaskId).toBeGreaterThan(0);
 			} finally {
 				await closeOpened(opened);
 			}

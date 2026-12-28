@@ -1,46 +1,62 @@
 /**
- * The `ask_user_question` tool (spec §7.3–7.5): validate, seed the
- * card, wait for a human — no timer anywhere, the user answers or
+ * The `ask_user_question` tool (spec §7.3–7.5): validate, seed the card, and
+ * PARK until a human settles it — no timer anywhere, the user answers or
  * declines, never a timeout.
  *
- * Order (load-bearing):
+ * WHY A PARK (pi-durable 1.12 signals). The wait used to be an in-memory
+ * `Waiters` map keyed by callId, resolved by the `interactionSettled` lifecycle
+ * event. That made the RECORD durable but the WAIT ephemeral: a restart dropped
+ * every waiter, which is why the tool needed `waiters.shuttingDown` to tell a
+ * clean shutdown (leave the record pending so the rerun re-seeds it) from a real
+ * cancellation (settle it `cancelled`). A crash could not be told from either.
  *
- * 1. `validateAsk` — an uncardable call is a tool error with nothing
- *    seeded, so the model can fix the call instead of the user
- *    answering a broken card.
- * 2. `jobs.isJobRun` — a scheduled job has nobody to ask; error BEFORE
- *    seeding so no orphan card lingers.
- * 3. Register the waiter BEFORE seeding: an answer can only commit once
- *    the record exists, and the waiter is already listening by then.
- * 4. `seedInteraction` is idempotent per callId — on the `replay:
- *    "safe"` rerun after a restart, the first-write-wins commit
- *    re-reads the same PENDING record instead of duplicating the card.
- * 5. `snapshotInteraction` once after seeding: covers the answer that
- *    committed before the waiter attached, and the answer given while
- *    the process was down (the rerun path).
- * 6. Await the waiter.
- * 7. On abort: a settled waiter's answer or decline WON the race and
- *    stands; otherwise a clean shutdown (`waiters.shuttingDown`,
- *    `harnessShutdown` fires before closeHarness) leaves the record
- *    PENDING so the rerun re-seeds it, and any other abort settles the
- *    record `cancelled` — inside try/catch, because a closing session
- *    rejects the commit and the original abort must still propagate.
+ * Now `execute()` returns a `sleep` park carrying `api.taskId` in its
+ * checkpoint, and the record carries that same id as `parkedTaskId`. Whoever
+ * settles the record — the answer route, the decline route, an extension —
+ * delivers the interaction-settled signal to that task, and the parked call
+ * runs again. A parked call holds NO invocation, so a question awaiting a human
+ * does not hold a process open, and the wait survives a restart because the
+ * task and the record both do.
  *
- * The execute wrapper's finally discards the waiter entry: a throw
- * BEFORE the await on `pending` (a rejecting seed) never runs
- * `wait()`'s own finally, and without the discard the entry would
- * leak past the failed call.
+ * THE RECORD IS AUTHORITATIVE, ALWAYS. A signal says "look again", not "here is
+ * the answer": every run re-reads the record and answers from it. A signal lost
+ * in a crash, a duplicate delivery, or an answer that landed before the park was
+ * recorded all reach the same correct outcome, because none of them can change
+ * what the record says.
+ *
+ * ORDER (load-bearing):
+ *
+ * 1. `validateAsk` — an uncardable call is a tool error with nothing seeded, so
+ *    the model can fix the call instead of the user answering a broken card.
+ * 2. `jobs.isJobRun` — a scheduled job has nobody to ask; error BEFORE seeding
+ *    so no orphan card lingers.
+ * 3. `seedInteraction` with `parkedTaskId: api.taskId` — idempotent per callId,
+ *    so a rerun after a restart re-reads the same PENDING record instead of
+ *    duplicating the card, and re-stamps the id for the task that now waits.
+ * 4. `snapshotInteraction` once after seeding: an answer that committed while
+ *    this call had no waiter (the process was down, or the human answered within
+ *    the same tick) is taken from the record, and no park happens at all.
+ * 5. Otherwise park on the record's callId.
+ * 6. On abort: a settled record's answer or decline WON the race and stands;
+ *    only a still-pending record is settled `cancelled`, and the original abort
+ *    error rethrows.
  */
 
 import { withoutAbortSignal, type Context } from "@earendil-works/chord/context";
-import { defineTool, type ToolRegistration, type ToolExecutionApi, type ToolExecutionResult } from "@earendil-works/pi-durable";
+import {
+	defineTool,
+	type ToolExecutionApi,
+	type ToolExecutionResult,
+	type ToolPark,
+	type ToolRegistration,
+} from "@earendil-works/pi-durable";
 import type { SigrunHost } from "@sigrun/sigrun/extension";
 import type { InteractionRecord } from "@sigrun/shared/interactions";
 import { ASK_KIND, buildCard } from "./card.js";
 import { formatResult } from "./result.js";
 import { AskParamsSchema, prepareAskArguments, type AskParams } from "./schema.js";
 import { validateAsk } from "./validate.js";
-import { Waiters, type Settled } from "./waiters.js";
+import type { Settled } from "./waiters.js";
 
 /** A stored record folded into the waiter's `Settled` shape. */
 function settledOfRecord(record: InteractionRecord): Settled {
@@ -73,42 +89,42 @@ function errorResult(message: string): { output: [{ type: "text"; text: string }
 	return { output: [{ type: "text" as const, text: message }], isError: true };
 }
 
-export function createAskTool(deps: { host: SigrunHost; waiters: Waiters }): ToolRegistration<typeof AskParamsSchema> {
-	const { host, waiters } = deps;
+export function createAskTool(deps: { host: SigrunHost }): ToolRegistration<typeof AskParamsSchema> {
+	const { host } = deps;
+
+	/** Fold a settled record into the result shape. */
+	function settledOf(record: InteractionRecord): Settled {
+		return settledOfRecord(record);
+	}
 
 	async function executeBody(
 		args: AskParams,
 		api: ToolExecutionApi,
 		context: Context,
-	): Promise<ToolExecutionResult> {
+	): Promise<ToolExecutionResult | ToolPark> {
 		/**
-		 * The abort path shared by the snapshot read and the wait. The
-		 * record is re-read FIRST: a non-pending record means the human's
-		 * answer or decline won the race and stands. Only a still-pending
-		 * record is settled `cancelled` (when this abort is not a clean
-		 * shutdown), so our own settle can never masquerade as the race
-		 * winner — and the ORIGINAL abort error is what rethrows.
+		 * Re-read the record, without the abort signal: the wake may arrive as
+		 * the run is being torn down, and the record's state is still the truth.
 		 */
-		const onAbort = async (error: unknown): Promise<{ error: unknown } | { settled: Settled }> => {
-			const before = await host
-				.snapshotInteraction(api.conversationId, api.callId, withoutAbortSignal(context))
+		const readRecord = async (): Promise<InteractionRecord | undefined> =>
+			await host
+				.snapshotInteraction(
+					api.conversationId,
+					api.callId,
+					withoutAbortSignal(context),
+				)
 				.catch(() => undefined);
-			if (before !== undefined && before.status !== "pending") {
-				return { settled: settledOfRecord(before) };
-			}
-			if (!waiters.shuttingDown) {
-				try {
-					await host.settleInteraction(
-						api.conversationId,
-						api.callId,
-						"cancelled",
-						withoutAbortSignal(context),
-					);
-				} catch (settleError) {
-					console.warn("ask_user_question: cancelling the seeded card failed", settleError);
-				}
-			}
-			return { error };
+
+		const finish = (settled: Settled): ToolExecutionResult => {
+			const result = formatResult(args, settled);
+			return {
+				output: [{ type: "text" as const, text: result.output }],
+				// SAFETY: AskDetails is built here from schema-typed fields only
+				// (strings/arrays), hence JSON; its interface lacks an index
+				// signature, so it is not structurally a JsonValue.
+				details: result.details as unknown as import("@earendil-works/chord/json").JsonValue,
+				...(result.isError ? { isError: true as const } : {}),
+			};
 		};
 
 		const invalid = validateAsk(args);
@@ -118,11 +134,24 @@ export function createAskTool(deps: { host: SigrunHost; waiters: Waiters }): Too
 			return errorResult(JOB_RUN_TEXT);
 		}
 
-		const pending = waiters.wait(api.callId, context);
-		// Mark the waiter observed NOW: a throw before the await below (a
-		// rejecting seed, an aborted snapshot) would otherwise leave its
-		// rejection unhandled at shutdown.
-		void pending.catch(() => undefined);
+		// The wake path: a run that has a wake reason is a PARKED call resumed.
+		// The record says what happened; the signal only said to look.
+		if (api.wake !== undefined) {
+			const record = await readRecord();
+			if (record === undefined) {
+				return errorResult(
+					"ask_user_question: the question's card is gone; it was probably withdrawn.",
+				);
+			}
+			if (record.status === "pending") {
+				// A wake that finds the record still pending is a delivery that
+				// carried no settle (a duplicate, or a delivery that raced). Park
+				// again rather than answering from nothing.
+				return park(api, args);
+			}
+			return finish(settledOf(record));
+		}
+
 		await host.seedInteraction(
 			api.conversationId,
 			{
@@ -131,49 +160,32 @@ export function createAskTool(deps: { host: SigrunHost; waiters: Waiters }): Too
 				status: "pending",
 				createdAt: Date.now(),
 				declinable: true,
-				// SAFETY: AskParams is Static<AskParamsSchema> — plain JSON by
-				// construction (validated against the schema by the harness), but
-				// the typebox interface carries no index signature.
+				// The task a settle must wake. Stamped on every seed, so a rerun
+				// after a restart points the record at the NEW task.
+				parkedTaskId: Number(api.taskId),
+				// SAFETY: AskParams is static-schema JSON by construction (validated
+				// by the harness), but its interface carries no index signature.
 				details: args as unknown as Record<string, import("@earendil-works/chord/json").JsonValue>,
 				body: buildCard(args),
 			},
 			context,
 		);
 
-		let settled: Settled;
-		let terminal = false;
-		let snap: Awaited<ReturnType<SigrunHost["snapshotInteraction"]>> | undefined;
-		try {
-			snap = await host.snapshotInteraction(api.conversationId, api.callId, context);
-		} catch (error) {
-			const outcome = await onAbort(error);
-			if ("error" in outcome) throw outcome.error;
-			settled = outcome.settled;
-			terminal = true;
+		// An answer that landed before we parked — the human was fast, or the
+		// process was down and the rerun is picking it up — needs no wait at all.
+		const seeded = await readRecord();
+		if (seeded !== undefined && seeded.status !== "pending") {
+			return finish(settledOf(seeded));
 		}
-		if (!terminal && snap !== undefined && snap.status !== "pending") {
-			settled = settledOfRecord(snap);
-			terminal = true;
-		}
-		if (!terminal) {
-			try {
-				settled = await pending;
-			} catch (error) {
-				const outcome = await onAbort(error);
-				if ("error" in outcome) throw outcome.error;
-				settled = outcome.settled;
-			}
-		}
-		if (settled! === undefined) throw new Error("ask_user_question: settled without a settle");
+		return park(api, args);
+	}
 
-		const result = formatResult(args, settled);
+	/** Park on this question's callId, carrying what a wake needs to resume. */
+	function park(api: ToolExecutionApi, args: AskParams): ToolPark {
 		return {
-			output: [{ type: "text" as const, text: result.output }],
-			// SAFETY: AskDetails is built here from schema-typed fields only
-			// (strings/arrays), hence JSON; its interface lacks an index
-			// signature, so it is not structurally a JsonValue.
-			details: result.details as unknown as import("@earendil-works/chord/json").JsonValue,
-			...(result.isError ? { isError: true as const } : {}),
+			kind: "sleep",
+			signals: [host.signals.interactionKey(api.callId)],
+			checkpoint: { callId: api.callId, questions: args.questions.length },
 		};
 	}
 
@@ -183,20 +195,47 @@ export function createAskTool(deps: { host: SigrunHost; waiters: Waiters }): Too
 		// Model-only: a code-mode script calling this would block a run no
 		// human watches (and its result is never recorded for replay).
 		callers: ["model"],
-		// Safe to rerun after a restart: the callId-keyed seed is idempotent,
-		// and the snapshot read picks up an answer given while down.
+		// Safe to rerun after a restart: the seed is idempotent per callId, and
+		// every run reads the RECORD, so an answer given while down is picked up
+		// and no duplicate card is created.
 		replay: "safe",
 		parameters: AskParamsSchema,
 		prepareArguments: prepareAskArguments,
 		execute: async (args: AskParams, api, context) => {
+			return await executeBody(args, api, context);
+		},
+		/**
+		 * The abort path for a PARKED call. pi-durable calls this when the call's
+		 * external work must be cleaned up (the run was aborted, or the task was
+		 * cancelled while sleeping), so it is where a still-pending card becomes
+		 * `cancelled`.
+		 *
+		 * The record is re-read FIRST: a non-pending record means the human's
+		 * answer or decline won the race and stands. Only a still-pending record
+		 * is settled — so this can never overwrite an answer. A settle failure is
+		 * logged rather than thrown: the call is already ending, and a closing
+		 * session rejecting the commit must not turn a cancellation into a crash.
+		 */
+		async cancel(args, api, context) {
+			const record = await host
+				.snapshotInteraction(
+					api.conversationId,
+					api.callId,
+					withoutAbortSignal(context),
+				)
+				.catch(() => undefined);
+			if (record !== undefined && record.status !== "pending") return;
 			try {
-				return await executeBody(args, api, context);
-			} finally {
-				// A throw before the await on `pending` (a rejecting seed, an
-				// aborted snapshot) never runs wait()'s own finally — drop the
-				// entry here so it cannot leak.
-				waiters.discard(api.callId);
+				await host.settleInteraction(
+					api.conversationId,
+					api.callId,
+					"cancelled",
+					withoutAbortSignal(context),
+				);
+			} catch (error) {
+				console.warn("ask_user_question: cancelling the seeded card failed", error);
 			}
+			void args;
 		},
 	});
 }

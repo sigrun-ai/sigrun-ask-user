@@ -7,6 +7,7 @@
  * dependency — the pattern of sigrun-todo's test/fake-host.ts.
  */
 
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -44,6 +45,14 @@ export interface FakeHostOptions {
 
 export interface FakeHost extends SigrunHost {
 	readonly calls: readonly FakeCall[];
+	/** The interaction table (tests seed a settled record directly). */
+	readonly records: Map<string, InteractionRecord>;
+	/**
+	 * Point the signal seam at a live harness. A park is woken only by a signal
+	 * that reaches the task, so the round trip has to use the harness's own
+	 * `signal()`; the default seam fails loudly rather than hanging a park.
+	 */
+	attachSignals(seam: SigrunHost["signals"]): void;
 	cleanup(): Promise<void>;
 }
 
@@ -62,6 +71,47 @@ export async function createFakeHost(opts: FakeHostOptions = {}): Promise<FakeHo
 	// The interaction table: one record per callId, terminal records stay
 	// terminal (seeding a terminal record is a no-op, per the host doc).
 	const records = new Map<string, InteractionRecord>();
+	/** The live seam, attached by a test that runs a real harness. */
+	/**
+	 * The seam, backed by a live harness when a test attaches one.
+	 *
+	 * A park is woken ONLY by a signal that reaches the task, and the token is
+	 * core's, so the fake cannot synthesize a wake: it delegates `wake()` to the
+	 * attached seam. Every call the wake needs is already in `host.signals`, so
+	 * the attached value is just the real one, forwarded.
+	 */
+	let attached: SigrunHost["signals"] | undefined;
+	const wakeSeam: SigrunHost["signals"] = {
+		deliver: async (taskId, token, key, value, context) => {
+			if (attached === undefined) {
+				throw new Error(
+					"ask-user test: attachSignals() before settling a parked call",
+				);
+			}
+			return await attached.deliver(taskId, token, key, value, context);
+		},
+		interactionKey: (callId: string) => ({
+			signal: "sigrun.interaction.settled",
+			key: callId,
+		}),
+		// The real wake: resolve the record, then signal with core's own token.
+		wake: async (conversationId, callId, context) => {
+			if (attached === undefined) return { woken: false };
+			return await attached.wake(conversationId, callId, context);
+		},
+	};
+	/**
+	 * Wake whatever is parked on a settled record. The record is already
+	 * terminal here; a gone waiter is ordinary, never an error.
+	 */
+	const wake = async (
+		conversationId: unknown,
+		callId: string,
+	): Promise<void> => {
+		await wakeSeam
+			.wake(conversationId as never, callId, BACKGROUND_CONTEXT as never)
+			.catch(() => undefined);
+	};
 	const terminal = (status: InteractionRecord["status"]): boolean =>
 		status === "answered" || status === "skipped" || status === "expired" || status === "cancelled";
 
@@ -125,13 +175,28 @@ export async function createFakeHost(opts: FakeHostOptions = {}): Promise<FakeHo
 			if (existing !== undefined && terminal(existing.status)) return;
 			records.set(interaction.callId, interaction);
 		},
-		answerInteraction: notUsed(),
-		settleInteraction: async (_conversationId, callId, status) => {
+		answerInteraction: async (conversationId, callId, answer) => {
+			record("answerInteraction", callId);
+			const existing = records.get(callId);
+			if (existing === undefined || terminal(existing.status)) return false;
+			records.set(callId, {
+				...existing,
+				status: "answered",
+				answer: answer as InteractionRecord["answer"],
+				answeredBy: "human",
+			});
+			// The settle WAKES the parked task, exactly as the answer route does:
+			// a recorded answer nobody hears would leave the call parked forever.
+			await wake(conversationId, callId);
+			return true;
+		},
+		settleInteraction: async (conversationId, callId, status) => {
 			record("settleInteraction", callId, status);
 			if (opts.settleRejects === true) throw new Error("session is closing");
 			const existing = records.get(callId);
 			if (existing === undefined || terminal(existing.status)) return false;
 			records.set(callId, { ...existing, status });
+			await wake(conversationId, callId);
 			return true;
 		},
 		peekInteraction: notUsed(),
@@ -188,11 +253,32 @@ export async function createFakeHost(opts: FakeHostOptions = {}): Promise<FakeHo
 		declineInteraction: notUsed(),
 		publishedHooks: { get: notUsed(), call: notUsed() },
 		spillHints: { get: notUsed(), set: notUsed() },
+		// The tool parks on this key. These unit tests drive the RECORD and the
+		// park SHAPE; the real wake (a signal reaching a live task) is covered by
+		// core's `signal-seam` suite, which has a real harness behind the seam.
+		signals: {
+			deliver: async (taskId, token, key, value, context) => {
+				record("signals.deliver", taskId, key);
+				return await wakeSeam.deliver(taskId, token, key, value, context);
+			},
+			interactionKey: (callId: string) => ({
+				signal: "sigrun.interaction.settled",
+				key: callId,
+			}),
+			wake: async (conversationId, callId, context) => {
+				if (attached === undefined) return { woken: false };
+				return await attached.wake(conversationId, callId, context);
+			},
+		},
 	};
 
 	return {
 		...host,
 		calls,
+		records,
+		attachSignals: (seam) => {
+			attached = seam;
+		},
 		cleanup: async () => {
 			await rm(root, { recursive: true, force: true });
 		},
